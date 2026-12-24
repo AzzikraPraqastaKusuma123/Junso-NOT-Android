@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Aplikasi uji yang membuka website lokal; tidak dipakai di APK release. -->
+    <string name="app_name">CRM Junso Lokal</string>
+    <string name="offline_subtitle">Pastikan HP dan komputer memakai Wi-Fi yang sama dan server lokal menyala, lalu ketuk Coba Lagi.</string>
+</resources>

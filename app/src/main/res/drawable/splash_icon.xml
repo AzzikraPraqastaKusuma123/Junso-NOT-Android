@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Logo Junso untuk layar pembuka Android: kanvas 288dp, logo di tengah area aman lingkaran 192dp -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="288dp"
+    android:height="288dp"
+    android:viewportWidth="1200"
+    android:viewportHeight="1200">
+    <group
+        android:translateX="344"
+        android:translateY="344">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M320,114 L384,94 L384,300 A128,128 0 0,1 128,300 L192,300 A64,64 0 0,0 320,300 Z" />
+        <path
+            android:fillColor="#F2B544"
+            android:pathData="M256,264 A36,36 0 1,0 256,336 A36,36 0 1,0 256,264 Z" />
+    </group>
+</vector>

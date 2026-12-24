@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="junso_navy">#09103A</color>
+    <color name="junso_navy_dark">#060B29</color>
+    <color name="junso_gold">#F2B544</color>
+    <color name="junso_surface">#F5F6F8</color>
+    <color name="junso_text_primary">#0F172A</color>
+    <color name="junso_text_muted">#64748B</color>
+    <color name="white">#FFFFFF</color>
+</resources>

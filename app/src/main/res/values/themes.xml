@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tema utama setelah layar pembuka selesai -->
+    <style name="Theme.JunsoNotApp" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">@color/junso_navy</item>
+        <item name="colorPrimaryDark">@color/junso_navy_dark</item>
+        <item name="colorAccent">@color/junso_gold</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/white</item>
+        <item name="android:windowBackground">@color/white</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <!-- Layar pembuka resmi Android: satu kali, navy dengan logo Junso -->
+    <style name="Theme.JunsoNotApp.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/junso_navy</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>
+        <item name="postSplashScreenTheme">@style/Theme.JunsoNotApp</item>
+    </style>
+</resources>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CRM Junso</string>
+    <string name="offline_title">Tidak ada koneksi internet</string>
+    <string name="offline_subtitle">Periksa data seluler atau Wi-Fi HP Anda, lalu ketuk Coba Lagi untuk membuka CRM Junso.</string>
+    <string name="offline_auto_hint">CRM Junso akan terbuka otomatis begitu internet tersambung lagi.</string>
+    <string name="retry_label">Coba Lagi</string>
+</resources>
