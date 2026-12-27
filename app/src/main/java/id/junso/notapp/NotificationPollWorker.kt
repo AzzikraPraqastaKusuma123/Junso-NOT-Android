@@ -39,8 +39,9 @@ class NotificationPollWorker(
         private const val QUICK_WORK_NAME = "junso_not_quick_poll"
         private const val KEY_STEP = "quick_step"
 
-        // Jeda setelah aplikasi ditutup: 45 detik, lalu 3 menit, lalu 8 menit. Sesudahnya cek rutin 15 menit.
-        private val QUICK_DELAYS_SECONDS = longArrayOf(45, 135, 300)
+        // Cek cepat beruntun setelah aplikasi ditutup: 10 dtk, 20 dtk, 40 dtk, 1 mnt, 2 mnt, 4 mnt, 6 mnt.
+        // Sesudahnya cek rutin 15 menit oleh WorkManager.
+        private val QUICK_DELAYS_SECONDS = longArrayOf(10, 20, 40, 60, 120, 240, 360)
 
         fun ensureScheduled(context: Context) {
             val constraints = Constraints.Builder()

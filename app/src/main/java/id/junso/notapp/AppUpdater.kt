@@ -43,8 +43,8 @@ object AppUpdater {
     private const val KEY_DISMISSED_CODE = "dismissed_version_code"
     private const val KEY_DISMISSED_AT = "dismissed_at"
 
-    private const val FOREGROUND_INTERVAL_MS = 60 * 60 * 1000L
-    private const val BACKGROUND_INTERVAL_MS = 6 * 60 * 60 * 1000L
+    private const val FOREGROUND_INTERVAL_MS = 5 * 60 * 1000L
+    private const val BACKGROUND_INTERVAL_MS = 60 * 60 * 1000L
     private const val REMIND_AGAIN_MS = 24 * 60 * 60 * 1000L
     private const val NOTIFICATION_ID = 6_000_000
     private const val APK_MIME = "application/vnd.android.package-archive"
@@ -138,7 +138,12 @@ object AppUpdater {
      * Dipanggil saat aplikasi tampil. Melanjutkan pemasangan yang menunggu izin,
      * lalu mengecek versi baru paling sering sekali sejam, atau langsung bila dibuka dari notifikasi.
      */
-    fun onResume(activity: Activity, forced: Boolean) {
+    fun onResume(
+        activity: Activity,
+        forced: Boolean,
+        bypassInterval: Boolean = false,
+        manualCheck: Boolean = false
+    ) {
         pendingInstall?.let { file ->
             if (canInstall(activity)) {
                 pendingInstall = null
@@ -149,7 +154,7 @@ object AppUpdater {
 
         val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
-        if (!forced && now - prefs.getLong(KEY_LAST_FOREGROUND_CHECK, 0L) < FOREGROUND_INTERVAL_MS) return
+        if (!forced && !bypassInterval && now - prefs.getLong(KEY_LAST_FOREGROUND_CHECK, 0L) < FOREGROUND_INTERVAL_MS) return
         prefs.edit { putLong(KEY_LAST_FOREGROUND_CHECK, now) }
 
         Thread {
@@ -157,7 +162,21 @@ object AppUpdater {
                 fetchNewer()
             } catch (_: Throwable) {
                 null
-            } ?: return@Thread
+            }
+            if (release == null) {
+                if (manualCheck) {
+                    mainHandler.post {
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            Toast.makeText(
+                                activity,
+                                "Aplikasi CRM Junso sudah versi terbaru (${BuildConfig.VERSION_NAME}).",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+                return@Thread
+            }
             val dismissedCode = prefs.getInt(KEY_DISMISSED_CODE, 0)
             val dismissedAt = prefs.getLong(KEY_DISMISSED_AT, 0L)
             val snoozed = dismissedCode == release.versionCode && System.currentTimeMillis() - dismissedAt < REMIND_AGAIN_MS
@@ -251,40 +270,62 @@ object AppUpdater {
 
     private fun fetchApk(release: Release, target: File, onProgress: (Int) -> Unit) {
         val cookie = CookieManager.getInstance().getCookie(NotificationHelper.BASE_URL).orEmpty()
-        val conn = (URL(release.downloadUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            instanceFollowRedirects = false
-            setRequestProperty("Cookie", cookie)
-            setRequestProperty("User-Agent", "JunsoNotAndroid/${BuildConfig.VERSION_NAME}")
-        }
-        try {
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("HTTP ${conn.responseCode}")
+        var currentUrl = release.downloadUrl
+        var redirects = 0
+        while (true) {
+            if (!NotificationHelper.isTrustedCrmUrl(currentUrl)) {
+                throw SecurityException("Untrusted APK redirect URL")
             }
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: release.size
-            conn.inputStream.use { input ->
-                FileOutputStream(target).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var done = 0L
-                    var lastPercent = -1
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        done += read
-                        if (total > 0) {
-                            val percent = ((done * 100) / total).toInt().coerceIn(0, 100)
-                            if (percent != lastPercent) {
-                                lastPercent = percent
-                                onProgress(percent)
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                setRequestProperty("Cookie", cookie)
+                setRequestProperty("User-Agent", "JunsoNotAndroid/${BuildConfig.VERSION_NAME}")
+            }
+            try {
+                val code = conn.responseCode
+                if (code in 301..303 || code == 307 || code == 308) {
+                    val location = conn.getHeaderField("Location").orEmpty()
+                    if (location.isBlank() || redirects >= 3) {
+                        throw IllegalStateException("Redirect limit exceeded")
+                    }
+                    val resolved = URL(URL(currentUrl), location).toString()
+                    if (!NotificationHelper.isTrustedCrmUrl(resolved)) {
+                        throw SecurityException("Untrusted APK redirect target")
+                    }
+                    currentUrl = resolved
+                    redirects += 1
+                    continue
+                }
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw IllegalStateException("HTTP $code")
+                }
+                val total = conn.contentLengthLong.takeIf { it > 0 } ?: release.size
+                conn.inputStream.use { input ->
+                    FileOutputStream(target).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var done = 0L
+                        var lastPercent = -1
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            done += read
+                            if (total > 0) {
+                                val percent = ((done * 100) / total).toInt().coerceIn(0, 100)
+                                if (percent != lastPercent) {
+                                    lastPercent = percent
+                                    onProgress(percent)
+                                }
                             }
                         }
                     }
                 }
+                return
+            } finally {
+                conn.disconnect()
             }
-        } finally {
-            conn.disconnect()
         }
     }
 

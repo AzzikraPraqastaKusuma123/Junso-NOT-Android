@@ -34,18 +34,20 @@ class NotificationActionReceiver : BroadcastReceiver() {
             else -> return
         }
 
+        // Owner dan Karyawan: /tasks/ID. Administrator: /update-tim/rooms/ID.
+        val roomPath = NotificationHelper.roomPath(appCtx, roomId)
         val pending = goAsync()
         Thread {
             try {
                 when (intent.action) {
-                    ACTION_READ_ROOM -> NotificationHelper.postForm("/tasks/$roomId/read", emptyMap())
+                    ACTION_READ_ROOM -> NotificationHelper.postForm("$roomPath/read", emptyMap())
                     ACTION_READ_ACTIVITY -> NotificationHelper.postForm("/activity/read", emptyMap())
                     ACTION_REPLY -> {
                         val sent = NotificationHelper.postForm(
-                            "/tasks/$roomId/messages",
+                            "$roomPath/messages",
                             mapOf("message" to reply.take(2000), "client_key" to NotificationHelper.newClientKey())
                         )
-                        if (sent) NotificationHelper.postForm("/tasks/$roomId/read", emptyMap())
+                        if (sent) NotificationHelper.postForm("$roomPath/read", emptyMap())
                         NotificationHelper.showReplyResult(appCtx, roomId, reply, sent)
                     }
                     ACTION_WA_REPLY -> {

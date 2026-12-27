@@ -41,13 +41,15 @@ object NotificationHelper {
     const val BASE_HOST = BuildConfig.BASE_HOST
     const val BASE_SCHEME = BuildConfig.BASE_SCHEME
 
-    // Kanal versi 2: getar dan suara dipasang tegas. Pengaturan kanal Android tidak bisa diubah
-    // setelah dibuat, jadi kanal lama dihapus dan diganti kanal baru.
-    const val CHANNEL_ID = "junso_pesan_v2"
-    const val CHANNEL_ACTIVITY = "junso_kabar_v2"
-    const val CHANNEL_ALERTS = "junso_peringatan_v2"
-    const val CHANNEL_WA = "junso_wa_grup_v1"
-    private val LEGACY_CHANNELS = listOf("junso_not_messages", "junso_activity", "junso_alerts")
+    // Kanal versi 3: IMPORTANCE_HIGH + VISIBILITY_PUBLIC agar popup banner muncul jelas di layar HP & layar kunci.
+    const val CHANNEL_ID = "junso_pesan_v3"
+    const val CHANNEL_ACTIVITY = "junso_kabar_v3"
+    const val CHANNEL_ALERTS = "junso_peringatan_v3"
+    const val CHANNEL_WA = "junso_wa_grup_v2"
+    private val LEGACY_CHANNELS = listOf(
+        "junso_not_messages", "junso_activity", "junso_alerts",
+        "junso_pesan_v2", "junso_kabar_v2", "junso_peringatan_v2", "junso_wa_grup_v1"
+    )
 
     const val EXTRA_TARGET_URL = "target_url"
     const val KEY_REPLY_TEXT = "junso_reply_text"
@@ -69,6 +71,15 @@ object NotificationHelper {
     private const val KEY_LAST_ALERT_ID = "last_alert_id"
     private const val KEY_WA_AFTER_MSG = "wa_after_msg"
     private const val KEY_WA_AFTER_SESSION = "wa_after_session"
+    private const val KEY_PULSE_SIG = "live_pulse_sig"
+    private const val KEY_MUTE_MODE = "notif_mute_mode"
+    private const val KEY_ROOM_PATH = "room_path_"
+    private const val KEY_ROOM_SECTION = "room_section_"
+
+    // Mode notifikasi dari ikon suara di aplikasi: bunyi, senyap (tetap muncul tanpa suara dan getar), atau mati.
+    const val MUTE_ALL = "all"
+    const val MUTE_SILENT = "silent"
+    const val MUTE_OFF = "off"
 
     // Rentang nomor notifikasi agar notifikasi ruang, aktivitas, dan cara lama tidak saling menimpa.
     private const val ROOM_ID_BASE = 1_000_000
@@ -96,6 +107,9 @@ object NotificationHelper {
     // tidak pernah membisukan notifikasi secara permanen.
     @Volatile
     private var inForegroundFlag: Boolean = false
+
+    @Volatile
+    private var activePageUrl: String = ""
 
     private val syncLock = Any()
 
@@ -140,7 +154,7 @@ object NotificationHelper {
                 lightColor = Color.rgb(242, 181, 68)
                 setSound(sound, audio)
                 setShowBadge(true)
-                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             }
 
         nm.createNotificationChannel(
@@ -161,7 +175,38 @@ object NotificationHelper {
         inForegroundFlag = foreground
     }
 
+    fun setActiveUrl(url: String?) {
+        activePageUrl = (url ?: "").trim()
+    }
+
     fun isInForeground(): Boolean = inForegroundFlag
+
+    /** Kirim notifikasi uji instan agar pengguna bisa langsung melihat popup banner di layar HP. */
+    fun showTestNotification(context: Context): Boolean {
+        ensureChannel(context)
+        if (!canNotify(context)) return false
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(ContextCompat.getColor(context, R.color.junso_navy))
+            .setContentTitle("Notifikasi CRM Junso aktif")
+            .setContentText("Pesan NOT, Asisten Junso, dan kabar tim akan muncul di layar HP Anda.")
+            .setSubText("Uji Notifikasi Layar HP")
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .bigText("Pesan NOT, laporan Asisten Junso, Masalah Teknis, dan kabar tim akan langsung muncul sebagai popup di layar HP Anda.")
+            )
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent(context, PULSE_ID + 99, "$BASE_URL/tasks"))
+        applyAlert(builder, VIBRATE_MESSAGE)
+        try {
+            NotificationManagerCompat.from(context).notify(PULSE_ID + 99, builder.build())
+            return true
+        } catch (_: SecurityException) {
+            return false
+        }
+    }
 
     /**
      * Sinkronisasi baseline saat user aktif atau baru menutup aplikasi agar tidak memunculkan
@@ -172,10 +217,99 @@ object NotificationHelper {
         Thread {
             try {
                 checkAndNotify(appCtx, silentBaselineOnly = true)
+                val cookie = currentCookie()
+                if (!cookie.isNullOrBlank()) {
+                    val pulse = fetchJson("$BASE_URL/live/pulse", cookie)
+                    if (pulse != null) {
+                        val sig = pulseSignature(pulse)
+                        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+                            putString(KEY_PULSE_SIG, sig)
+                        }
+                    }
+                }
             } catch (_: Throwable) {
                 // Abaikan error jaringan latar belakang.
             }
         }.start()
+    }
+
+    /** Hapus kursor notifikasi saat akun keluar/pindah login agar sesi akun berikutnya bersih. */
+    fun resetCursors(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            remove(KEY_AFTER_MSG)
+            remove(KEY_AFTER_TASK)
+            remove(KEY_LAST_ACTIVITY_ID)
+            remove(KEY_LAST_ALERT_ID)
+            remove(KEY_WA_AFTER_MSG)
+            remove(KEY_WA_AFTER_SESSION)
+            remove(KEY_PULSE_SIG)
+            remove(KEY_LAST_PULSE_MSG_ID)
+        }
+    }
+
+    private fun pulseSignature(pulse: JSONObject): String = listOf(
+        pulse.optLong("latest_not_msg_id", 0L),
+        pulse.optLong("latest_task_id", 0L),
+        pulse.optLong("latest_activity_id", 0L),
+        pulse.optLong("latest_alert_id", 0L),
+        pulse.optLong("latest_wa_msg_id", 0L),
+        jsonText(pulse, "latest_briefing_at")
+    ).joinToString(":")
+
+    fun muteMode(context: Context): String {
+        val mode = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_MUTE_MODE, MUTE_ALL)
+        return if (mode == MUTE_SILENT || mode == MUTE_OFF) mode else MUTE_ALL
+    }
+
+    fun setMuteMode(context: Context, mode: String): String {
+        val clean = if (mode == MUTE_SILENT || mode == MUTE_OFF) mode else MUTE_ALL
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit { putString(KEY_MUTE_MODE, clean) }
+        return clean
+    }
+
+    /**
+     * Alamat ruang untuk Balas dan Tandai dibaca. Owner dan Karyawan memakai /tasks/ID,
+     * Administrator memakai /update-tim/rooms/ID. Hanya dua bentuk itu yang diterima.
+     */
+    fun roomPath(context: Context, roomId: Long): String {
+        val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_ROOM_PATH + roomId, null)
+        return if (saved == "/update-tim/rooms/$roomId") saved else "/tasks/$roomId"
+    }
+
+    private fun roomOpenUrl(context: Context, roomId: Long): String =
+        if (roomPath(context, roomId).startsWith("/update-tim/")) "$BASE_URL/update-tim?room=$roomId" else "$BASE_URL/tasks?task=$roomId"
+
+    private fun rememberRoom(context: Context, roomId: Long, path: String, section: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            if (path == "/update-tim/rooms/$roomId") putString(KEY_ROOM_PATH + roomId, path) else remove(KEY_ROOM_PATH + roomId)
+            if (section.isNotBlank()) putString(KEY_ROOM_SECTION + roomId, section.take(60))
+        }
+    }
+
+    private fun roomSection(context: Context, roomId: Long): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_ROOM_SECTION + roomId, null).orEmpty()
+
+    /**
+     * Cek detak ringan /live/pulse tiap 5 detik saat layar menyala.
+     * Hanya menarik detail notifikasi ketika ada pesan NOT, Asisten Junso, LIVE, aktivitas, alert, atau WA baru.
+     * Mengembalikan versi APK terbaru di server (0 jika tidak terbaca) untuk pemicu auto-update seketika.
+     */
+    fun checkRealtimePulse(context: Context): Int {
+        val cookie = currentCookie()
+        if (cookie.isNullOrBlank()) return 0
+        val pulse = fetchJson("$BASE_URL/live/pulse", cookie) ?: return 0
+        val sig = pulseSignature(pulse)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prevSig = prefs.getString(KEY_PULSE_SIG, null)
+        if (prevSig == null) {
+            // Inisialisasi kursor pertama secara senyap agar tidak membanjiri notifikasi lama.
+            prefs.edit { putString(KEY_PULSE_SIG, sig) }
+            checkAndNotify(context, silentBaselineOnly = true)
+        } else if (prevSig != sig) {
+            prefs.edit { putString(KEY_PULSE_SIG, sig) }
+            checkAndNotify(context, silentBaselineOnly = false)
+        }
+        return pulse.optInt("apk_version_code", 0)
     }
 
     fun checkAndNotify(context: Context, silentBaselineOnly: Boolean = false) {
@@ -186,7 +320,9 @@ object NotificationHelper {
             }
 
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val suppressNotif = silentBaselineOnly || isInForeground()
+            // Tampilkan popup banner di layar HP meskipun aplikasi sedang terbuka,
+            // kecuali ruang chat yang sedang dilihat langsung di layar (dicek per item).
+            val suppressNotif = silentBaselineOnly
 
             // 1. Pesan chat dan NOT baru, lengkap dengan pengirim dan isi pesan.
             // Penerimanya sama dengan notifikasi web NOT. Bila server belum punya alamat ini,
@@ -307,11 +443,18 @@ object NotificationHelper {
         if (suppressNotif || items.length() == 0) return true
 
         ensureChannel(context)
+        val openRoomId = if (isInForeground()) roomIdFromUrl(activePageUrl) else null
+        var postedRoomCount = 0
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
             val roomId = item.optLong("room_id", 0L)
             if (roomId <= 0L) continue
             notifiedRooms.add(roomId)
+            // Ruang chat yang sedang dibuka langsung di layar tidak perlu popup ganda.
+            if (openRoomId != null && openRoomId == roomId) continue
+            postedRoomCount++
+            val section = jsonText(item, "section")
+            rememberRoom(context, roomId, jsonText(item, "room_path"), section)
             val targetUrl = normalizeTargetUrl(jsonText(item, "url"))
             val title = jsonText(item, "title").ifBlank { "CRM Junso" }
             val body = jsonText(item, "body").ifBlank { "Ada pesan baru di NOT." }
@@ -326,7 +469,7 @@ object NotificationHelper {
                     title = title,
                     body = body,
                     targetUrl = targetUrl,
-                    subText = if (isGroup) "Grup baru di NOT" else "NOT baru",
+                    subText = section.ifBlank { if (isGroup) "Grup baru di NOT" else "NOT baru" },
                     avatarName = title.substringAfter(" dari ", "NOT"),
                     pattern = VIBRATE_MESSAGE,
                     lockScreenText = if (isGroup) "Anda ditambahkan ke grup NOT" else "Ada NOT baru untuk Anda",
@@ -342,10 +485,14 @@ object NotificationHelper {
                 roomTitle = jsonText(item, "room_title"),
                 sender = jsonText(item, "sender"),
                 body = body,
-                targetUrl = targetUrl
+                targetUrl = targetUrl,
+                canReply = item.optBoolean("can_reply", true),
+                isBot = item.optBoolean("is_bot", false)
             )
         }
-        showSummary(context)
+        if (postedRoomCount > 0) {
+            showSummary(context)
+        }
         return true
     }
 
@@ -642,7 +789,7 @@ object NotificationHelper {
             .setSubText("Bot Grup WA · $label")
             .setStyle(style)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPublicVersion(publicVersion(context, CHANNEL_WA, "Bot Grup WA: $label di $group"))
             .setGroup(GROUP_WA)
             .setOnlyAlertOnce(alertOnce)
@@ -752,7 +899,10 @@ object NotificationHelper {
     /** Nomor ruang NOT dari alamat seperti /tasks?app=not&task=12. */
     fun roomIdFromUrl(url: String?): Long? {
         return try {
-            (url ?: "").toUri().getQueryParameter("task")?.toLongOrNull()?.takeIf { it > 0L }
+            val uri = (url ?: "").toUri()
+            val raw = uri.getQueryParameter("task")
+                ?: if (uri.path.orEmpty().startsWith("/update-tim")) uri.getQueryParameter("room") else null
+            raw?.toLongOrNull()?.takeIf { it > 0L }
         } catch (_: Throwable) {
             null
         }
@@ -864,9 +1014,10 @@ object NotificationHelper {
             .build()
     }
 
-    /** Getar, suara, dan lampu untuk Android 7 ke bawah. Android 8 ke atas memakai pengaturan kanal. */
+    /** Getar, suara, dan lampu untuk popup heads-up di layar HP (Android 7 ke bawah dan Android 8+). */
     private fun applyAlert(builder: NotificationCompat.Builder, pattern: LongArray) {
         builder.setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             .setVibrate(pattern)
             .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
             .setLights(Color.rgb(242, 181, 68), 800, 2000)
@@ -915,7 +1066,9 @@ object NotificationHelper {
         roomTitle: String,
         sender: String,
         body: String,
-        targetUrl: String
+        targetUrl: String,
+        canReply: Boolean = true,
+        isBot: Boolean = false
     ) {
         if (!canNotify(context)) return
         val notificationId = roomNotificationId(roomId)
@@ -943,9 +1096,11 @@ object NotificationHelper {
             roomId = roomId,
             style = style,
             contentTitle = if (isGroup) roomTitle else title,
-            contentText = if (isGroup && sender.isNotBlank()) "$sender: $text" else text,
+            contentText = if (isGroup && sender.isNotBlank() && !isBot) "$sender: $text" else text,
             targetUrl = targetUrl,
-            alertOnce = false
+            alertOnce = false,
+            canReply = canReply,
+            isBot = isBot
         )
     }
 
@@ -956,13 +1111,21 @@ object NotificationHelper {
         contentTitle: String,
         contentText: String,
         targetUrl: String,
-        alertOnce: Boolean
+        alertOnce: Boolean,
+        canReply: Boolean = true,
+        isBot: Boolean = false
     ) {
         val notificationId = roomNotificationId(roomId)
         val isGroup = style.isGroupConversation
         val incoming = style.messages.count { it.person != null && it.person?.key != me.key }
         val lastSpeaker = style.messages.lastOrNull { it.person != null && it.person?.key != me.key }?.person?.name?.toString() ?: contentTitle
         val roomName = style.conversationTitle?.toString().orEmpty()
+        val subTextLabel = when {
+            roomSection(context, roomId).isNotBlank() -> roomSection(context, roomId)
+            isBot || !canReply -> "Asisten Junso · Otomatis"
+            isGroup -> "Grup NOT"
+            else -> "Chat pribadi NOT"
+        }
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
@@ -970,24 +1133,26 @@ object NotificationHelper {
             .setLargeIcon(avatar(if (isGroup) roomName.ifBlank { contentTitle } else lastSpeaker))
             .setContentTitle(contentTitle)
             .setContentText(contentText)
-            .setSubText(if (isGroup) "Grup NOT" else "Chat pribadi NOT")
+            .setSubText(subTextLabel)
             .setStyle(style)
             .setNumber(incoming)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPublicVersion(
                 publicVersion(
                     context,
                     CHANNEL_ID,
-                    if (isGroup) "Pesan baru di $roomName" else "Pesan baru dari $lastSpeaker"
+                    if (isGroup) "Pesan baru di $roomName ($subTextLabel)" else "Pesan baru dari $lastSpeaker ($subTextLabel)"
                 )
             )
             .setGroup(GROUP_KEY)
             .setOnlyAlertOnce(alertOnce)
             .setAutoCancel(true)
             .setContentIntent(openIntent(context, notificationId, targetUrl))
-            .addAction(replyAction(context, roomId, notificationId))
-            .addAction(markRoomReadAction(context, roomId, notificationId))
+        if (canReply) {
+            builder.addAction(replyAction(context, roomId, notificationId))
+        }
+        builder.addAction(markRoomReadAction(context, roomId, notificationId))
         applyAlert(builder, VIBRATE_MESSAGE)
         if (alertOnce) builder.setSilent(true)
         post(context, notificationId, builder)
@@ -1001,7 +1166,7 @@ object NotificationHelper {
         val notificationId = roomNotificationId(roomId)
         val existing = findActiveNotification(context, notificationId)
         val style = existing?.let { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it) }
-        val targetUrl = "$BASE_URL/tasks?task=$roomId"
+        val targetUrl = roomOpenUrl(context, roomId)
 
         if (style == null) {
             if (!sent) {
@@ -1116,7 +1281,7 @@ object NotificationHelper {
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPublicVersion(publicVersion(context, channelId, lockScreenText))
             .setGroup(group)
             .setWhen(System.currentTimeMillis())
@@ -1134,6 +1299,10 @@ object NotificationHelper {
 
     private fun post(context: Context, notificationId: Int, builder: NotificationCompat.Builder) {
         if (!canNotify(context)) return
+        when (muteMode(context)) {
+            MUTE_OFF -> return
+            MUTE_SILENT -> builder.setSilent(true)
+        }
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         } catch (_: SecurityException) {

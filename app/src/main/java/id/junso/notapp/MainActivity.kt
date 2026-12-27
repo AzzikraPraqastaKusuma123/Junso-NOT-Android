@@ -18,9 +18,11 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -84,6 +86,42 @@ class MainActivity : AppCompatActivity() {
     private var askedCameraForChooser = false
     private var sawLoginPage = false
     private var lastRenderGoneMs = 0L
+
+    // Cek detak ringan /live/pulse setiap 5 detik saat aplikasi dibuka agar popup banner
+    // (NOT, Asisten Junso, LIVE, AI, pesanan) dan update APK baru langsung muncul di layar HP.
+    private val foregroundPollIntervalMs = 5_000L
+    private var promptedApkCode = BuildConfig.VERSION_CODE
+    private val foregroundPollRunnable = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed && NotificationHelper.isInForeground()) {
+                val currentUrl = try {
+                    webView.url.orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val readyForPoll = firstLoadFinished && !sawLoginPage && !currentUrl.contains("/login", ignoreCase = true)
+                if (readyForPoll) {
+                    val appCtx = applicationContext
+                    Thread {
+                        try {
+                            val serverApkCode = NotificationHelper.checkRealtimePulse(appCtx)
+                            if (serverApkCode > promptedApkCode) {
+                                promptedApkCode = serverApkCode
+                                mainHandler.post {
+                                    if (!isFinishing && !isDestroyed) {
+                                        AppUpdater.onResume(this@MainActivity, forced = false, bypassInterval = true)
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            // Abaikan gangguan jaringan sementara.
+                        }
+                    }.start()
+                }
+                mainHandler.postDelayed(this, foregroundPollIntervalMs)
+            }
+        }
+    }
 
     // Aplikasi membuka website utuh mulai dari Beranda sesuai akun, sama persis dengan website.
     // Fitur baru di website otomatis ikut tampil di aplikasi tanpa APK baru.
@@ -319,8 +357,11 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         NotificationHelper.setForeground(true)
-        NotificationHelper.syncBaselineAsync(this)
+        NotificationHelper.setActiveUrl(webView.url)
         webView.onResume()
+        // Mulai cek notifikasi langsung setiap 15 detik selama aplikasi tampil di layar.
+        mainHandler.removeCallbacks(foregroundPollRunnable)
+        mainHandler.postDelayed(foregroundPollRunnable, 3_000L)
         // Dibuka dari notifikasi "Versi baru" langsung menawarkan pemasangan.
         val forcedUpdate = intent?.getBooleanExtra(AppUpdater.EXTRA_SHOW_UPDATE, false) == true
         if (forcedUpdate) intent?.removeExtra(AppUpdater.EXTRA_SHOW_UPDATE)
@@ -328,10 +369,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        mainHandler.removeCallbacks(foregroundPollRunnable)
         CookieManager.getInstance().flush()
-        // Sinkron baseline sebelum masuk latar belakang agar pesan yang baru dikirim/dibaca
-        // tidak memicu notifikasi palsu 45 detik kemudian.
-        NotificationHelper.syncBaselineAsync(this)
         NotificationHelper.setForeground(false)
         NotificationPollWorker.enqueueQuickBackgroundCheck(this)
         webView.onPause()
@@ -449,11 +488,20 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 hasMainFrameError = false
                 topProgress.visibility = View.VISIBLE
+                NotificationHelper.setActiveUrl(url)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                NotificationHelper.setActiveUrl(url)
+                NotificationHelper.roomIdFromUrl(url)?.let { NotificationHelper.cancelRoom(this@MainActivity, it) }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 CookieManager.getInstance().flush()
                 topProgress.visibility = View.GONE
+                NotificationHelper.setActiveUrl(url)
+                NotificationHelper.roomIdFromUrl(url)?.let { NotificationHelper.cancelRoom(this@MainActivity, it) }
                 if (!hasMainFrameError) {
                     offlineOverlay.visibility = View.GONE
                 }
@@ -462,21 +510,28 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Throwable) {
                     ""
                 }
+                var justLoggedIn = false
                 if (path.startsWith("/login")) {
+                    if (!sawLoginPage) {
+                        NotificationHelper.resetCursors(this@MainActivity)
+                    }
                     sawLoginPage = true
                 } else if (sawLoginPage) {
                     // Bersihkan riwayat /login agar tombol Back tidak berputar kembali ke /login
                     sawLoginPage = false
+                    justLoggedIn = true
                     view?.clearHistory()
                 }
                 if (!firstLoadFinished) {
                     firstLoadFinished = true
                     keepSplash = false
+                    NotificationHelper.syncBaselineAsync(this@MainActivity)
+                } else if (justLoggedIn) {
+                    NotificationHelper.syncBaselineAsync(this@MainActivity)
                 }
                 if (!printShimAtStart) {
                     view?.evaluateJavascript(printShim, null)
                 }
-                NotificationHelper.syncBaselineAsync(this@MainActivity)
             }
 
             override fun onReceivedError(
@@ -603,9 +658,37 @@ class MainActivity : AppCompatActivity() {
         val origin = setOf(NotificationHelper.BASE_URL)
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
         try {
-            WebViewCompat.addWebMessageListener(webView, "JunsoAndroid", origin) { _, message, _, isMainFrame, _ ->
-                if (isMainFrame && message.data == "print") {
-                    printCurrentPage()
+            WebViewCompat.addWebMessageListener(webView, "JunsoAndroid", origin) { _, message, _, isMainFrame, replyProxy ->
+                if (!isMainFrame) return@addWebMessageListener
+                val data = message.data.orEmpty()
+                when {
+                    data == "print" -> printCurrentPage()
+                    // Ikon suara di halaman CRM: baca atau ubah mode notifikasi HP ini.
+                    data == "notif-mode" -> {
+                        replyProxy.postMessage("notif-mode:" + NotificationHelper.muteMode(this))
+                        replyProxy.postMessage("battery-opt:" + if (isIgnoringBatteryOptimizations()) "exempt" else "restricted")
+                    }
+                    data.startsWith("notif-mode:") -> {
+                        val saved = NotificationHelper.setMuteMode(this, data.removePrefix("notif-mode:"))
+                        replyProxy.postMessage("notif-mode:$saved")
+                    }
+                    data == "test-notif" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            replyProxy.postMessage("test-notif:perm")
+                        } else {
+                            val ok = NotificationHelper.showTestNotification(this)
+                            replyProxy.postMessage(if (ok) "test-notif:ok" else "test-notif:denied")
+                        }
+                    }
+                    data == "battery-opt" -> requestIgnoreBatteryOptimizations()
+                    data == "notif-settings" -> openNotificationSettings()
+                    data == "check-update" -> {
+                        replyProxy.postMessage("update-check:started")
+                        AppUpdater.onResume(this, forced = true, bypassInterval = true, manualCheck = true)
+                    }
                 }
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -614,6 +697,49 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Throwable) {
             printShimAtStart = false
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        try {
+            if (!isIgnoringBatteryOptimizations()) {
+                startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:$packageName".toUri())
+                )
+                return
+            }
+            Toast.makeText(this, "CRM Junso sudah bebas dari pembatasan baterai.", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+            } catch (_: Throwable) {
+                Toast.makeText(this, "Buka Pengaturan HP > Aplikasi > CRM Junso > Baterai > Tidak dibatasi.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+            } else {
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri())
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Buka Pengaturan HP > Aplikasi > CRM Junso > Notifikasi.", Toast.LENGTH_LONG).show()
         }
     }
 

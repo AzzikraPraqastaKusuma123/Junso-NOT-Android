@@ -29,8 +29,8 @@ android {
         applicationId = "id.junso.notapp"
         minSdk = 24
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.2.7"
+        versionCode = 19
+        versionName = "1.3.2"
         buildConfigField("String", "BASE_URL", "\"https://crm.junso.id\"")
         buildConfigField("String", "BASE_HOST", "\"crm.junso.id\"")
         buildConfigField("String", "BASE_SCHEME", "\"https\"")
